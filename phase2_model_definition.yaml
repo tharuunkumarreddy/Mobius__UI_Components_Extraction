@@ -1,0 +1,158 @@
+name: phase2_model_definition
+display_name: Phase 2 Model Definition (CLIP)
+description: Defines CLIP-based models for component classification within categories
+
+parameters:
+  clip_model_name:
+    type: str
+    default: "ViT-B/32"
+    options: ["ViT-B/32", "ViT-B/16", "ViT-L/14"]
+    description: CLIP model variant to use
+  
+  dropout_rate:
+    type: float
+    default: 0.1
+    description: Dropout rate for classification head
+  
+  categories:
+    type: list
+    default: ["input_forms", "buttons_actions", "navigation", "content_display", 
+              "feedback_status", "layout_structure", "interactive_elements", "visual_enhancements"]
+    description: List of UI categories
+
+inputs:
+  component_mappings:
+    type: file
+    format: json
+    description: Component mappings per category
+
+outputs:
+  clip_models:
+    type: dict
+    description: Dictionary of CLIP models per category
+  
+  model_configs:
+    type: dict
+    description: Model configuration for each category
+
+code: |
+  import torch
+  import torch.nn as nn
+  import json
+  from pathlib import Path
+  import clip
+  
+  # Load component mappings
+  mappings_dir = Path("/kaggle/working/label_mappings")
+  with open(mappings_dir / "component_mappings.json") as f:
+      component_mappings = json.load(f)
+  
+  device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+  
+  class CLIPComponentClassifier(nn.Module):
+      """CLIP-based component classifier for a specific category"""
+      
+      def __init__(self, clip_model, num_components, dropout_rate=0.1):
+          super(CLIPComponentClassifier, self).__init__()
+          
+          self.clip_model = clip_model
+          self.feature_dim = clip_model.visual.output_dim
+          self.num_components = num_components
+          
+          # Classification head
+          self.head = nn.Sequential(
+              nn.Dropout(dropout_rate),
+              nn.Linear(self.feature_dim, num_components)
+          )
+          
+          # Ensure CLIP model is in float32
+          self.clip_model.float()
+          
+      def forward(self, images):
+          # Extract CLIP features
+          features = self.clip_model.encode_image(images)
+          features = features / features.norm(dim=-1, keepdim=True)  # L2 normalize
+          features = features.float()  # Ensure float32
+          
+          # Classify with head
+          logits = self.head(features)
+          return logits
+      
+      def get_features(self, images):
+          """Extract normalized CLIP features"""
+          with torch.no_grad():
+              features = self.clip_model.encode_image(images)
+              features = features / features.norm(dim=-1, keepdim=True)
+              return features.float()
+  
+  def create_category_models(categories, component_mappings, clip_model_name, dropout_rate):
+      """Create CLIP models for each category"""
+      models = {}
+      configs = {}
+      
+      for category in categories:
+          if category not in component_mappings:
+              print(f"Warning: No component mapping found for category: {category}")
+              continue
+          
+          num_components = component_mappings[category]["num_components"]
+          
+          # Load fresh CLIP model for each category
+          clip_model, _ = clip.load(clip_model_name, device=device)
+          
+          # Create classifier
+          model = CLIPComponentClassifier(
+              clip_model=clip_model,
+              num_components=num_components,
+              dropout_rate=dropout_rate
+          )
+          
+          model.to(device)
+          
+          models[category] = model
+          configs[category] = {
+              "clip_model_name": clip_model_name,
+              "num_components": num_components,
+              "dropout_rate": dropout_rate,
+              "feature_dim": model.feature_dim,
+              "components": component_mappings[category]["components"],
+              "component_to_idx": component_mappings[category]["component_to_idx"],
+              "idx_to_component": component_mappings[category]["idx_to_component"]
+          }
+          
+          print(f"Created CLIP model for {category}: {num_components} components")
+      
+      return models, configs
+  
+  # Create models for all categories
+  clip_models, model_configs = create_category_models(
+      categories=categories,
+      component_mappings=component_mappings,
+      clip_model_name=clip_model_name,
+      dropout_rate=dropout_rate
+  )
+  
+  print(f"Created {len(clip_models)} CLIP models for Phase 2")
+  print(f"Using CLIP model: {clip_model_name}")
+  print(f"Device: {device}")
+  
+  # Summary
+  total_params = 0
+  for category, model in clip_models.items():
+      params = sum(p.numel() for p in model.parameters())
+      trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+      total_params += params
+      print(f"  {category}: {model_configs[category]['num_components']} components, {trainable_params:,} trainable params")
+  
+  print(f"Total parameters across all models: {total_params:,}")
+
+requirements:
+  - torch
+  - clip-by-openai
+
+tags:
+  - model-definition
+  - clip
+  - computer-vision
+  - phase2
+  - component-classification

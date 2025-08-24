@@ -1,0 +1,142 @@
+name: label_mapping
+display_name: Label Mapping Generator
+description: Creates category and component label mappings from dataset structure
+
+parameters:
+  data_root:
+    type: str
+    default: "/kaggle/working/dataset_split"
+    description: Root directory of split dataset
+  
+  output_dir:
+    type: str
+    default: "/kaggle/working/label_mappings"
+    description: Directory to save label mapping files
+
+inputs:
+  split_dataset:
+    type: dataset
+    description: Dataset with train/val/test splits
+
+outputs:
+  category_mappings:
+    type: file
+    format: json
+    description: Category to index mappings
+  
+  component_mappings:
+    type: file
+    format: json
+    description: Component to index mappings per category
+
+code: |
+  import json
+  from pathlib import Path
+  
+  def list_category_paths(split_dir: Path):
+      """Get immediate subfolders inside train/ (these are categories)"""
+      return sorted([p for p in split_dir.iterdir() if p.is_dir()])
+  
+  def build_index(root: Path):
+      """
+      Returns:
+        categories: sorted list of unique category names
+      """
+      categories = []
+      for cat_dir in list_category_paths(root):
+          categories.append(cat_dir.name)
+      categories = sorted(set(categories))
+      return categories
+  
+  def discover_components_in_category(data_dir: Path, category: str, split: str = "train"):
+      """Automatically discover all component folders within a category."""
+      category_path = data_dir / split / category
+      if not category_path.exists():
+          print(f"Warning: Category path does not exist: {category_path}")
+          return []
+      
+      components = []
+      for item in category_path.iterdir():
+          if item.is_dir():
+              components.append(item.name)
+      
+      print(f"Found components in {category}: {components}")
+      return sorted(components)
+  
+  def get_all_components_mapping(data_dir: Path):
+      """Discover all components for each category from the dataset structure."""
+      components_mapping = {}
+      categories = build_index(data_dir / "train")
+      
+      for category in categories:
+          components = discover_components_in_category(data_dir, category, "train")
+          if components:
+              components_mapping[category] = components
+          else:
+              print(f"Warning: No components found for category {category}")
+      
+      return components_mapping
+  
+  # Setup paths
+  data_root = Path(data_root)
+  output_dir = Path(output_dir)
+  output_dir.mkdir(parents=True, exist_ok=True)
+  
+  # Build category mappings from TRAIN split
+  train_root = data_root / "train"
+  categories = build_index(train_root)
+  category_to_idx = {c: i for i, c in enumerate(categories)}
+  idx_to_category = {i: c for c, i in category_to_idx.items()}
+  
+  # Build component mappings
+  components_mapping = get_all_components_mapping(data_root)
+  
+  # Create component mappings for each category
+  component_mappings = {}
+  for category, components in components_mapping.items():
+      component_to_idx = {comp: idx for idx, comp in enumerate(components)}
+      idx_to_component = {idx: comp for comp, idx in component_to_idx.items()}
+      
+      component_mappings[category] = {
+          "component_to_idx": component_to_idx,
+          "idx_to_component": idx_to_component,
+          "components": components,
+          "num_components": len(components)
+      }
+  
+  # Save category mappings
+  with open(output_dir / "category_to_idx.json", "w") as f:
+      json.dump(category_to_idx, f, indent=2)
+  
+  with open(output_dir / "idx_to_category.json", "w") as f:
+      json.dump(idx_to_category, f, indent=2)
+  
+  # Save component mappings
+  with open(output_dir / "component_mappings.json", "w") as f:
+      json.dump(component_mappings, f, indent=2)
+  
+  # Save summary
+  summary = {
+      "categories": categories,
+      "num_categories": len(categories),
+      "components_per_category": {cat: len(comps) for cat, comps in components_mapping.items()},
+      "total_components": sum(len(comps) for comps in components_mapping.values())
+  }
+  
+  with open(output_dir / "mapping_summary.json", "w") as f:
+      json.dump(summary, f, indent=2)
+  
+  print("Categories:", categories)
+  print("Component mapping:")
+  for cat, comps in components_mapping.items():
+      print(f"  {cat}: {len(comps)} components")
+  
+  print(f"Label mappings saved to: {output_dir}")
+
+requirements:
+  - pathlib
+
+tags:
+  - label-mapping
+  - data-preprocessing
+  - computer-vision

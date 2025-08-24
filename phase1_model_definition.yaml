@@ -1,0 +1,154 @@
+name: phase1_model_definition
+display_name: Phase 1 Model Definition (ResNet50)
+description: Defines ResNet50-based model for category classification
+
+parameters:
+  num_categories:
+    type: int
+    default: 8
+    description: Number of UI categories
+  
+  dropout_rate:
+    type: float
+    default: 0.2
+    description: Dropout rate for classification head
+  
+  pretrained:
+    type: bool
+    default: true
+    description: Use pretrained weights
+  
+  freeze_backbone:
+    type: bool
+    default: false
+    description: Freeze backbone weights during training
+
+inputs:
+  label_mappings:
+    type: file
+    format: json
+    description: Category label mappings
+
+outputs:
+  model:
+    type: object
+    description: Initialized ResNet50 model
+  
+  model_config:
+    type: dict
+    description: Model configuration parameters
+
+code: |
+  import torch
+  import torch.nn as nn
+  from torchvision.models import resnet50, ResNet50_Weights
+  import json
+  from pathlib import Path
+  
+  # Load label mappings to get number of categories
+  mappings_dir = Path("/kaggle/working/label_mappings")
+  
+  with open(mappings_dir / "category_to_idx.json") as f:
+      category_to_idx = json.load(f)
+  
+  num_categories = len(category_to_idx)
+  
+  class CategoryClassifier(nn.Module):
+      """ResNet50-based category classifier for Phase 1"""
+      
+      def __init__(self, num_classes, dropout_rate=0.2, pretrained=True, freeze_backbone=False):
+          super(CategoryClassifier, self).__init__()
+          
+          # Load ResNet50 backbone
+          if pretrained:
+              weights = ResNet50_Weights.IMAGENET1K_V2
+              self.backbone = resnet50(weights=weights)
+          else:
+              self.backbone = resnet50(weights=None)
+          
+          # Get feature dimension
+          feature_dim = self.backbone.fc.in_features
+          
+          # Replace classifier head
+          self.backbone.fc = nn.Sequential(
+              nn.Dropout(p=dropout_rate),
+              nn.Linear(feature_dim, num_classes)
+          )
+          
+          # Optionally freeze backbone
+          if freeze_backbone:
+              for param in self.backbone.parameters():
+                  param.requires_grad = False
+              # Unfreeze classifier head
+              for param in self.backbone.fc.parameters():
+                  param.requires_grad = True
+          
+          self.num_classes = num_classes
+          self.dropout_rate = dropout_rate
+          self.pretrained = pretrained
+          self.freeze_backbone = freeze_backbone
+      
+      def forward(self, x):
+          return self.backbone(x)
+      
+      def get_features(self, x):
+          """Extract features before classification layer"""
+          x = self.backbone.conv1(x)
+          x = self.backbone.bn1(x)
+          x = self.backbone.relu(x)
+          x = self.backbone.maxpool(x)
+          
+          x = self.backbone.layer1(x)
+          x = self.backbone.layer2(x)
+          x = self.backbone.layer3(x)
+          x = self.backbone.layer4(x)
+          
+          x = self.backbone.avgpool(x)
+          x = torch.flatten(x, 1)
+          
+          return x
+  
+  # Initialize model
+  device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+  
+  model = CategoryClassifier(
+      num_classes=num_categories,
+      dropout_rate=dropout_rate,
+      pretrained=pretrained,
+      freeze_backbone=freeze_backbone
+  )
+  
+  model.to(device)
+  
+  # Model configuration
+  model_config = {
+      "model_type": "ResNet50",
+      "num_categories": num_categories,
+      "dropout_rate": dropout_rate,
+      "pretrained": pretrained,
+      "freeze_backbone": freeze_backbone,
+      "feature_dim": 2048,  # ResNet50 feature dimension
+      "device": str(device),
+      "total_params": sum(p.numel() for p in model.parameters()),
+      "trainable_params": sum(p.numel() for p in model.parameters() if p.requires_grad)
+  }
+  
+  print(f"Model initialized on device: {device}")
+  print(f"Number of categories: {num_categories}")
+  print(f"Total parameters: {model_config['total_params']:,}")
+  print(f"Trainable parameters: {model_config['trainable_params']:,}")
+  
+  if freeze_backbone:
+      print("Backbone frozen - only training classification head")
+  else:
+      print("Full model training enabled")
+
+requirements:
+  - torch
+  - torchvision
+
+tags:
+  - model-definition
+  - resnet50
+  - computer-vision
+  - phase1

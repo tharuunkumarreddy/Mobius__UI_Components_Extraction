@@ -1,0 +1,179 @@
+name: requirements
+display_name: Project Requirements
+description: System and Python package requirements for UI Component Classification project
+
+system_requirements:
+  python_version: ">=3.8"
+  cuda_version: ">=11.0"  # Optional, for GPU acceleration
+  memory: ">=8GB"  # Minimum RAM requirement
+  storage: ">=5GB"  # For models and datasets
+
+python_packages:
+  core:
+    - torch>=1.12.0
+    - torchvision>=0.13.0
+    - numpy>=1.21.0
+    - pillow>=8.3.0
+    - pathlib
+    - json
+    - os
+    - math
+    - time
+    - warnings
+    - shutil
+    - glob
+    - random
+  
+  data_processing:
+    - pandas>=1.3.0
+    - scikit-learn>=1.0.0
+    - tqdm>=4.62.0
+  
+  deep_learning:
+    - clip-by-openai
+    # Install with: pip install git+https://github.com/openai/CLIP.git
+  
+  optional:
+    - matplotlib>=3.5.0  # For visualization
+    - seaborn>=0.11.0   # For better plots
+    - jupyter>=1.0.0    # For notebook support
+
+pip_install_commands:
+  - "pip install torch torchvision torchaudio"
+  - "pip install pandas scikit-learn tqdm pillow numpy"
+  - "pip install git+https://github.com/openai/CLIP.git"
+  - "pip install matplotlib seaborn jupyter"
+
+conda_install_commands:
+  - "conda install pytorch torchvision torchaudio pytorch-cuda=11.8 -c pytorch -c nvidia"
+  - "conda install pandas scikit-learn tqdm pillow numpy matplotlib seaborn jupyter -c conda-forge"
+  - "pip install git+https://github.com/openai/CLIP.git"
+
+docker_requirements:
+  base_image: "pytorch/pytorch:1.13.1-cuda11.6-cudnn8-runtime"
+  additional_packages:
+    - git
+    - wget
+    - unzip
+
+environment_setup:
+  kaggle:
+    gpu_required: true
+    internet_required: true  # For downloading CLIP models
+    dataset_requirements:
+      - "UI component images organized in category/component structure"
+      - "Minimum 100 images per component for good performance"
+    
+  colab:
+    runtime: "GPU (T4/V100/A100 recommended)"
+    mount_drive: true
+    packages_to_install:
+      - "!pip install git+https://github.com/openai/CLIP.git"
+      - "!pip install tqdm"
+  
+  local:
+    gpu_memory: ">=6GB VRAM recommended"
+    cpu_cores: ">=4 cores recommended"
+    storage_space: ">=10GB for full pipeline"
+
+model_requirements:
+  phase1_resnet50:
+    memory_usage: "~100MB"
+    inference_time: "~50ms per image (GPU)"
+    parameters: "~25M"
+  
+  phase2_clip_models:
+    memory_usage: "~400MB per category model"
+    inference_time: "~100ms per image (GPU)"
+    parameters: "~150M per category"
+  
+  total_system:
+    estimated_memory: "~4GB (8 category models)"
+    estimated_storage: "~2GB (all models)"
+
+data_requirements:
+  input_format:
+    - "Images: JPG, PNG, WEBP formats supported"
+    - "Resolution: 224x224 recommended (will be resized)"
+    - "Color: RGB images (converted from grayscale if needed)"
+  
+  dataset_structure: |
+    dataset/
+    ├── category1/
+    │   ├── component1/
+    │   │   ├── image1.jpg
+    │   │   └── image2.png
+    │   └── component2/
+    │       └── image3.jpg
+    └── category2/
+        └── component3/
+            └── image4.png
+  
+  categories:
+    - "input_forms"
+    - "buttons_actions"
+    - "navigation"
+    - "content_display"
+    - "feedback_status"
+    - "layout_structure"
+    - "interactive_elements"
+    - "visual_enhancements"
+
+performance_notes:
+  - "GPU acceleration strongly recommended for training"
+  - "CPU inference possible but slower"
+  - "Batch processing recommended for multiple images"
+  - "Mixed precision training used to reduce memory usage"
+
+troubleshooting:
+  common_issues:
+    - issue: "CUDA out of memory"
+      solution: "Reduce batch_size parameter or use smaller images"
+    
+    - issue: "CLIP installation fails"
+      solution: "Use: pip install git+https://github.com/openai/CLIP.git"
+    
+    - issue: "Model loading errors"
+      solution: "Ensure all checkpoint files are present and accessible"
+    
+    - issue: "Dataset not found"
+      solution: "Verify dataset structure matches expected format"
+
+version_compatibility:
+  tested_versions:
+    - "Python 3.8, 3.9, 3.10"
+    - "PyTorch 1.12+, 1.13+, 2.0+"
+    - "CUDA 11.6, 11.8, 12.0"
+  
+  known_incompatibilities:
+    - "Python < 3.8"
+    - "PyTorch < 1.12"
+    - "Very old GPU drivers"
+
+installation_script: |
+  #!/bin/bash
+  # Installation script for UI Component Classification
+  
+  echo "Installing UI Component Classification requirements..."
+  
+  # Update pip
+  python -m pip install --upgrade pip
+  
+  # Install core packages
+  pip install torch torchvision torchaudio
+  pip install pandas scikit-learn tqdm pillow numpy
+  
+  # Install CLIP
+  pip install git+https://github.com/openai/CLIP.git
+  
+  # Install optional packages
+  pip install matplotlib seaborn jupyter
+  
+  echo "Installation complete!"
+  echo "Verify installation with: python -c 'import torch, clip; print(\"Success!\")'"
+
+tags:
+  - requirements
+  - setup
+  - dependencies
+  - installation

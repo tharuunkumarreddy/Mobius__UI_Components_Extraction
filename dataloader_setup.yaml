@@ -1,0 +1,267 @@
+name: dataloader_setup
+display_name: DataLoader Setup
+description: Creates PyTorch DataLoaders for training and validation with appropriate transforms
+
+parameters:
+  data_root:
+    type: str
+    default: "/kaggle/working/dataset_split"
+    description: Root directory of split dataset
+  
+  batch_size:
+    type: int
+    default: 32
+    description: Batch size for data loaders
+  
+  image_size:
+    type: int
+    default: 224
+    description: Image size for resizing
+  
+  num_workers:
+    type: int
+    default: 2
+    description: Number of workers for data loading
+  
+  pin_memory:
+    type: bool
+    default: true
+    description: Pin memory for faster GPU transfer
+  
+  augmentation_strength:
+    type: str
+    default: "medium"
+    options: ["light", "medium", "strong"]
+    description: Data augmentation strength
+
+inputs:
+  split_dataset:
+    type: dataset
+    description: Dataset with train/val/test splits
+  
+  label_mappings:
+    type: file
+    format: json
+    description: Category and component label mappings
+
+outputs:
+  train_loader:
+    type: object
+    description: Training data loader
+  
+  val_loader:
+    type: object
+    description: Validation data loader
+  
+  test_loader:
+    type: object
+    description: Test data loader (optional)
+
+code: |
+  import json
+  from pathlib import Path
+  import torch
+  from torch.utils.data import Dataset, DataLoader
+  from torchvision import transforms
+  from torchvision.models import ResNet50_Weights
+  from PIL import Image
+  from glob import glob
+  
+  # Load label mappings
+  mappings_dir = Path("/kaggle/working/label_mappings")  # Adjust based on previous brick output
+  
+  with open(mappings_dir / "category_to_idx.json") as f:
+      category_to_idx = json.load(f)
+  
+  with open(mappings_dir / "component_mappings.json") as f:
+      component_mappings = json.load(f)
+  
+  # Image extensions
+  IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+  
+  def list_category_paths(split_dir: Path):
+      """Get immediate subfolders inside train/ (these are categories)"""
+      return sorted([p for p in split_dir.iterdir() if p.is_dir()])
+  
+  def list_images_under_category(category_dir: Path):
+      """Images live under category/component/*.ext (two levels)"""
+      files = []
+      for comp_dir in category_dir.iterdir():
+          if comp_dir.is_dir():
+              for f in comp_dir.iterdir():
+                  if f.is_file() and f.suffix.lower() in IMG_EXTS:
+                      files.append(f)
+      return files
+  
+  class UICategoryDataset(Dataset):
+      """Labels each image by its CATEGORY (parent of component)."""
+      def __init__(self, split_root: Path, category_to_idx: dict, transform=None):
+          self.transform = transform
+          self.samples = []
+          self.category_to_idx = category_to_idx
+  
+          # Gather (path, category_idx)
+          for cat in sorted(category_to_idx.keys()):
+              cat_dir = split_root / cat
+              if not cat_dir.exists(): 
+                  continue
+              for img_path in list_images_under_category(cat_dir):
+                  self.samples.append((img_path, category_to_idx[cat]))
+  
+          if len(self.samples) == 0:
+              raise RuntimeError(f"No images found under {split_root}. Check paths.")
+  
+      def __len__(self): 
+          return len(self.samples)
+  
+      def __getitem__(self, idx):
+          path, y = self.samples[idx]
+          img = Image.open(path).convert("RGB")
+          if self.transform: 
+              img = self.transform(img)
+          return img, y
+  
+  class CategoryComponentDataset(Dataset):
+      """Dataset for loading images from a specific category with component-level labels."""
+      def __init__(self, root: Path, category: str, component_mappings: dict, split: str = "train", transform=None):
+          self.transform = transform
+          self.category = category
+          self.split = split
+          
+          # Get components for this category
+          if category not in component_mappings:
+              raise ValueError(f"No components found for category: {category}")
+          
+          self.component_to_idx = component_mappings[category]["component_to_idx"]
+          self.components = component_mappings[category]["components"]
+          
+          # Build samples list
+          self.samples = []
+          category_folder = root / split / category
+          
+          if not category_folder.exists():
+              raise FileNotFoundError(f"Category folder not found: {category_folder}")
+          
+          for component in self.components:
+              component_dir = category_folder / component
+              if component_dir.exists():
+                  for img_path in component_dir.iterdir():
+                      if img_path.suffix.lower() in IMG_EXTS:
+                          self.samples.append((img_path, self.component_to_idx[component]))
+          
+          if len(self.samples) == 0:
+              raise ValueError(f"No samples found for category {category} in {split} split")
+  
+      def __len__(self):
+          return len(self.samples)
+  
+      def __getitem__(self, idx):
+          img_path, label = self.samples[idx]
+          try:
+              img = Image.open(img_path).convert("RGB")
+              if self.transform:
+                  img = self.transform(img)
+              return img, label
+          except Exception as e:
+              print(f"Error loading image {img_path}: {e}")
+              # Return a black image as fallback
+              img = Image.new('RGB', (224, 224), color='black')
+              if self.transform:
+                  img = self.transform(img)
+              return img, label
+  
+  # Setup transforms based on augmentation strength
+  imagenet_stats = ResNet50_Weights.IMAGENET1K_V2.transforms()
+  
+  base_transforms = [
+      transforms.Resize((image_size, image_size)),
+      transforms.ToTensor(),
+      transforms.Normalize(mean=imagenet_stats.mean, std=imagenet_stats.std)
+  ]
+  
+  if augmentation_strength == "light":
+      train_transforms = [
+          transforms.Resize((image_size, image_size)),
+          transforms.RandomHorizontalFlip(p=0.3),
+          transforms.ToTensor(),
+          transforms.Normalize(mean=imagenet_stats.mean, std=imagenet_stats.std)
+      ]
+  elif augmentation_strength == "medium":
+      train_transforms = [
+          transforms.Resize((image_size, image_size)),
+          transforms.RandomHorizontalFlip(p=0.5),
+          transforms.RandomResizedCrop(image_size, scale=(0.8, 1.0)),
+          transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.15, hue=0.02),
+          transforms.ToTensor(),
+          transforms.Normalize(mean=imagenet_stats.mean, std=imagenet_stats.std)
+      ]
+  else:  # strong
+      train_transforms = [
+          transforms.Resize((image_size, image_size)),
+          transforms.RandomHorizontalFlip(p=0.5),
+          transforms.RandomResizedCrop(image_size, scale=(0.7, 1.0)),
+          transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2, hue=0.05),
+          transforms.RandomRotation(degrees=10),
+          transforms.ToTensor(),
+          transforms.Normalize(mean=imagenet_stats.mean, std=imagenet_stats.std)
+      ]
+  
+  train_tfms = transforms.Compose(train_transforms)
+  eval_tfms = transforms.Compose(base_transforms)
+  
+  # Setup paths
+  data_root = Path(data_root)
+  train_root = data_root / "train"
+  val_root = data_root / "val"
+  test_root = data_root / "test"
+  
+  # Create datasets
+  train_ds = UICategoryDataset(train_root, category_to_idx, transform=train_tfms)
+  val_ds = UICategoryDataset(val_root, category_to_idx, transform=eval_tfms)
+  
+  # Create data loaders
+  train_loader = DataLoader(
+      train_ds, 
+      batch_size=batch_size, 
+      shuffle=True,
+      num_workers=num_workers, 
+      pin_memory=pin_memory
+  )
+  
+  val_loader = DataLoader(
+      val_ds, 
+      batch_size=batch_size, 
+      shuffle=False,
+      num_workers=num_workers, 
+      pin_memory=pin_memory
+  )
+  
+  # Optional test loader
+  test_loader = None
+  if test_root.exists():
+      test_ds = UICategoryDataset(test_root, category_to_idx, transform=eval_tfms)
+      test_loader = DataLoader(
+          test_ds, 
+          batch_size=batch_size, 
+          shuffle=False,
+          num_workers=num_workers, 
+          pin_memory=pin_memory
+      )
+  
+  print(f"Train dataset size: {len(train_ds)}")
+  print(f"Val dataset size: {len(val_ds)}")
+  if test_loader:
+      print(f"Test dataset size: {len(test_ds)}")
+  print(f"Number of categories: {len(category_to_idx)}")
+
+requirements:
+  - torch
+  - torchvision
+  - pillow
+  - pathlib
+
+tags:
+  - data-loading
+  - pytorch
+  - computer-vision
+  - data-preprocessing

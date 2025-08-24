@@ -1,0 +1,463 @@
+name: evaluation
+display_name: Model Evaluation
+description: Evaluates trained models on test set and generates comprehensive metrics
+
+parameters:
+  phase1_model_dir:
+    type: str
+    default: "/kaggle/working/phase1_resnet50"
+    description: Directory containing Phase 1 model
+  
+  phase2_model_dir:
+    type: str
+    default: "/kaggle/working/phase2_clip_models"
+    description: Directory containing Phase 2 models
+  
+  output_dir:
+    type: str
+    default: "/kaggle/working/evaluation_results"
+    description: Directory to save evaluation results
+  
+  batch_size:
+    type: int
+    default: 32
+    description: Batch size for evaluation
+
+inputs:
+  test_dataset:
+    type: dataset
+    description: Test dataset for evaluation
+  
+  trained_models:
+    type: dict
+    description: Dictionary of trained model checkpoints
+
+outputs:
+  evaluation_report:
+    type: file
+    format: json
+    description: Comprehensive evaluation report
+  
+  confusion_matrices:
+    type: file
+    format: json
+    description: Confusion matrices for all models
+
+code: |
+  import json
+  import torch
+  import torch.nn.functional as F
+  from pathlib import Path
+  from torch.utils.data import DataLoader
+  from torchvision import transforms
+  from sklearn.metrics import classification_report, confusion_matrix, accuracy_score
+  import numpy as np
+  import clip
+  
+  # Setup paths
+  phase1_dir = Path(phase1_model_dir)
+  phase2_dir = Path(phase2_model_dir)
+  output_dir = Path(output_dir)
+  output_dir.mkdir(parents=True, exist_ok=True)
+  
+  device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+  
+  # Load label mappings
+  mappings_dir = Path("/kaggle/working/label_mappings")
+  with open(mappings_dir / "category_to_idx.json") as f:
+      category_to_idx = json.load(f)
+  with open(mappings_dir / "idx_to_category.json") as f:
+      idx_to_category = {int(k): v for k, v in json.load(f).items()}
+  with open(mappings_dir / "component_mappings.json") as f:
+      component_mappings = json.load(f)
+  
+  class CategoryClassifier:
+      """Phase 1: ResNet50-based category classifier"""
+      
+      def __init__(self, model_dir):
+          self.model_dir = Path(model_dir)
+          self.device = device
+          self._load_model()
+          self._setup_transforms()
+      
+      def _load_model(self):
+          from torchvision.models import resnet50
+          import torch.nn as nn
+          
+          model_path = self.model_dir / "phase1_resnet50_best.pt"
+          checkpoint = torch.load(model_path, map_location="cpu")
+          
+          self.model = resnet50(weights=None)
+          self.model.fc = nn.Sequential(
+              nn.Dropout(p=0.2),
+              nn.Linear(self.model.fc.in_features, len(category_to_idx))
+          )
+          
+          self.model.load_state_dict(checkpoint["model_state"])
+          self.model.eval()
+          self.model.to(self.device)
+      
+      def _setup_transforms(self):
+          from torchvision.models import ResNet50_Weights
+          imagenet_stats = ResNet50_Weights.IMAGENET1K_V2.transforms()
+          
+          self.transform = transforms.Compose([
+              transforms.Resize((224, 224)),
+              transforms.ToTensor(),
+              transforms.Normalize(mean=imagenet_stats.mean, std=imagenet_stats.std)
+          ])
+      
+      @torch.no_grad()
+      def predict_batch(self, images):
+          logits = self.model(images)
+          probs = F.softmax(logits, dim=-1)
+          return probs
+  
+  class ComponentClassifier:
+      """Phase 2: CLIP-based component classifiers"""
+      
+      def __init__(self, models_dir):
+          self.models_dir = Path(models_dir)
+          self.device = device
+          self.loaded_models = {}
+          self._discover_available_models()
+      
+      def _discover_available_models(self):
+          self.available_models = {}
+          for model_file in self.models_dir.glob("*_clip_best.pt"):
+              category_name = model_file.stem.replace("_clip_best", "")
+              self.available_models[category_name.upper()] = model_file
+      
+      def _load_model_for_category(self, category):
+          category_upper = category.upper()
+          
+          if category_upper in self.loaded_models:
+              return self.loaded_models[category_upper]
+          
+          model_file = self.available_models[category_upper]
+          checkpoint = torch.load(model_file, map_location="cpu")
+          
+          # Load CLIP backbone
+          clip_model, _ = clip.load("ViT-B/32", device=self.device)
+          clip_model.load_state_dict(checkpoint["clip_model_state"])
+          clip_model.float()
+          clip_model.eval()
+          
+          # Create classification head
+          import torch.nn as nn
+          feature_dim = clip_model.visual.output_dim
+          num_classes = len(checkpoint["components"])
+          
+          head = nn.Sequential(
+              nn.Dropout(0.1),
+              nn.Linear(feature_dim, num_classes)
+          )
+          head.load_state_dict(checkpoint["head_state"])
+          head.float()
+          head.eval()
+          head.to(self.device)
+          
+          # Setup preprocessing
+          preprocess = transforms.Compose([
+              transforms.Resize((224, 224)),
+              transforms.ToTensor(),
+              transforms.Normalize(
+                  mean=[0.48145466, 0.4578275, 0.40821073],
+                  std=[0.26862954, 0.26130258, 0.27577711]
+              )
+          ])
+          
+          idx_to_component = {}
+          if 'idx_to_component' in checkpoint:
+              for k, v in checkpoint['idx_to_component'].items():
+                  idx_to_component[int(k)] = v
+          else:
+              idx_to_component = {i: comp for i, comp in enumerate(checkpoint['components'])}
+          
+          model_info = {
+              'clip_model': clip_model,
+              'head': head,
+              'preprocess': preprocess,
+              'components': checkpoint['components'],
+              'component_to_idx': checkpoint['component_to_idx'],
+              'idx_to_component': idx_to_component
+          }
+          
+          self.loaded_models[category_upper] = model_info
+          return model_info
+      
+      @torch.no_grad() 
+      def predict_batch(self, images, category):
+          model_info = self._load_model_for_category(category)
+          
+          # Extract CLIP features
+          features = model_info['clip_model'].encode_image(images)
+          features = features / features.norm(dim=-1, keepdim=True)
+          features = features.float()
+          
+          # Classify with head
+          logits = model_info['head'](features)
+          probs = F.softmax(logits, dim=-1)
+          
+          return probs, model_info['idx_to_component']
+  
+  def evaluate_phase1(category_classifier, test_loader):
+      """Evaluate Phase 1 category classification"""
+      all_preds = []
+      all_targets = []
+      all_probs = []
+      
+      print("Evaluating Phase 1 (Category Classification)...")
+      
+      with torch.no_grad():
+          for images, targets in test_loader:
+              images = images.to(device)
+              probs = category_classifier.predict_batch(images)
+              
+              preds = probs.argmax(dim=1).cpu().numpy()
+              all_preds.extend(preds)
+              all_targets.extend(targets.numpy())
+              all_probs.extend(probs.cpu().numpy())
+      
+      # Calculate metrics
+      accuracy = accuracy_score(all_targets, all_preds)
+      
+      # Classification report
+      target_names = [idx_to_category[i] for i in range(len(category_to_idx))]
+      class_report = classification_report(all_targets, all_preds, 
+                                         target_names=target_names, 
+                                         output_dict=True)
+      
+      # Confusion matrix
+      cm = confusion_matrix(all_targets, all_preds)
+      
+      return {
+          'accuracy': float(accuracy),
+          'classification_report': class_report,
+          'confusion_matrix': cm.tolist(),
+          'predictions': all_preds,
+          'targets': all_targets,
+          'probabilities': all_probs
+      }
+  
+  def evaluate_phase2(component_classifier, test_dataset_path):
+      """Evaluate Phase 2 component classification for each category"""
+      results = {}
+      
+      print("Evaluating Phase 2 (Component Classification)...")
+      
+      for category in component_mappings.keys():
+          print(f"Evaluating category: {category}")
+          
+          try:
+              # Create category-specific test dataset
+              from torch.utils.data import Dataset
+              from PIL import Image
+              
+              class CategoryTestDataset(Dataset):
+                  def __init__(self, root, category, component_mappings, transform=None):
+                      self.transform = transform
+                      self.samples = []
+                      self.component_to_idx = component_mappings[category]["component_to_idx"]
+                      
+                      category_folder = Path(root) / "test" / category
+                      if not category_folder.exists():
+                          return
+                      
+                      IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+                      for component in component_mappings[category]["components"]:
+                          component_dir = category_folder / component
+                          if component_dir.exists():
+                              for img_path in component_dir.iterdir():
+                                  if img_path.suffix.lower() in IMG_EXTS:
+                                      self.samples.append((img_path, self.component_to_idx[component]))
+                  
+                  def __len__(self):
+                      return len(self.samples)
+                  
+                  def __getitem__(self, idx):
+                      img_path, label = self.samples[idx]
+                      img = Image.open(img_path).convert("RGB")
+                      if self.transform:
+                          img = self.transform(img)
+                      return img, label
+              
+              # CLIP preprocessing
+              clip_transform = transforms.Compose([
+                  transforms.Resize((224, 224)),
+                  transforms.ToTensor(),
+                  transforms.Normalize(
+                      mean=[0.48145466, 0.4578275, 0.40821073],
+                      std=[0.26862954, 0.26130258, 0.27577711]
+                  )
+              ])
+              
+              test_ds = CategoryTestDataset(
+                  Path("/kaggle/working/dataset_split"), 
+                  category, 
+                  component_mappings, 
+                  clip_transform
+              )
+              
+              if len(test_ds) == 0:
+                  print(f"No test samples found for category: {category}")
+                  continue
+              
+              test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
+              
+              all_preds = []
+              all_targets = []
+              all_probs = []
+              
+              with torch.no_grad():
+                  for images, targets in test_loader:
+                      images = images.to(device)
+                      probs, idx_to_comp = component_classifier.predict_batch(images, category)
+                      
+                      preds = probs.argmax(dim=1).cpu().numpy()
+                      all_preds.extend(preds)
+                      all_targets.extend(targets.numpy())
+                      all_probs.extend(probs.cpu().numpy())
+              
+              # Calculate metrics
+              accuracy = accuracy_score(all_targets, all_preds)
+              
+              # Classification report
+              target_names = [idx_to_comp[i] for i in range(len(component_mappings[category]["components"]))]
+              class_report = classification_report(all_targets, all_preds, 
+                                                 target_names=target_names, 
+                                                 output_dict=True)
+              
+              # Confusion matrix
+              cm = confusion_matrix(all_targets, all_preds)
+              
+              results[category] = {
+                  'accuracy': float(accuracy),
+                  'classification_report': class_report,
+                  'confusion_matrix': cm.tolist(),
+                  'num_test_samples': len(test_ds),
+                  'num_components': len(component_mappings[category]["components"])
+              }
+              
+              print(f"  {category}: {accuracy:.3f} accuracy on {len(test_ds)} samples")
+              
+          except Exception as e:
+              print(f"Error evaluating category {category}: {e}")
+              results[category] = {'error': str(e)}
+      
+      return results
+  
+  def evaluate_end_to_end(category_classifier, component_classifier, test_dataset_path):
+      """Evaluate end-to-end pipeline (Phase 1 + Phase 2)"""
+      print("Evaluating End-to-End Pipeline...")
+      
+      # This would require implementing the full pipeline evaluation
+      # For now, we'll return a placeholder
+      return {
+          'note': 'End-to-end evaluation requires implementing full pipeline with test images',
+          'description': 'This would test: Image -> Phase1 (category) -> Phase2 (component) -> Final prediction'
+      }
+  
+  # Initialize classifiers
+  print("Loading Phase 1 model...")
+  phase1_classifier = CategoryClassifier(phase1_dir)
+  
+  print("Loading Phase 2 models...")
+  phase2_classifier = ComponentClassifier(phase2_dir)
+  
+  # Create test data loader for Phase 1
+  from torch.utils.data import Dataset
+  from PIL import Image
+  
+  class TestDataset(Dataset):
+      def __init__(self, root, category_to_idx, transform=None):
+          self.transform = transform
+          self.samples = []
+          self.category_to_idx = category_to_idx
+          
+          test_root = Path(root) / "test"
+          IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+          
+          for cat in sorted(category_to_idx.keys()):
+              cat_dir = test_root / cat
+              if not cat_dir.exists():
+                  continue
+              for comp_dir in cat_dir.iterdir():
+                  if comp_dir.is_dir():
+                      for img_path in comp_dir.iterdir():
+                          if img_path.suffix.lower() in IMG_EXTS:
+                              self.samples.append((img_path, category_to_idx[cat]))
+      
+      def __len__(self):
+          return len(self.samples)
+      
+      def __getitem__(self, idx):
+          img_path, label = self.samples[idx]
+          img = Image.open(img_path).convert("RGB")
+          if self.transform:
+              img = self.transform(img)
+          return img, label
+  
+  test_dataset = TestDataset(
+      "/kaggle/working/dataset_split",
+      category_to_idx,
+      phase1_classifier.transform
+  )
+  
+  test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+  
+  # Run evaluations
+  print(f"Test dataset size: {len(test_dataset)}")
+  
+  phase1_results = evaluate_phase1(phase1_classifier, test_loader)
+  phase2_results = evaluate_phase2(phase2_classifier, "/kaggle/working/dataset_split")
+  end_to_end_results = evaluate_end_to_end(phase1_classifier, phase2_classifier, "/kaggle/working/dataset_split")
+  
+  # Compile final results
+  evaluation_report = {
+      'dataset_info': {
+          'test_samples': len(test_dataset),
+          'num_categories': len(category_to_idx),
+          'categories': list(category_to_idx.keys())
+      },
+      'phase1_results': phase1_results,
+      'phase2_results': phase2_results,
+      'end_to_end_results': end_to_end_results,
+      'summary': {
+          'phase1_accuracy': phase1_results['accuracy'],
+          'phase2_avg_accuracy': np.mean([r.get('accuracy', 0) for r in phase2_results.values() if 'accuracy' in r]),
+          'phase2_categories_evaluated': len([r for r in phase2_results.values() if 'accuracy' in r])
+      }
+  }
+  
+  # Save results
+  with open(output_dir / "evaluation_report.json", 'w') as f:
+      json.dump(evaluation_report, f, indent=2)
+  
+  # Save confusion matrices separately for easier access
+  confusion_matrices = {
+      'phase1': phase1_results['confusion_matrix'],
+      'phase2': {cat: res.get('confusion_matrix', []) for cat, res in phase2_results.items()}
+  }
+  
+  with open(output_dir / "confusion_matrices.json", 'w') as f:
+      json.dump(confusion_matrices, f, indent=2)
+  
+  print("\nEVALUATION COMPLETE")
+  print(f"Phase 1 Accuracy: {phase1_results['accuracy']:.3f}")
+  print(f"Phase 2 Average Accuracy: {evaluation_report['summary']['phase2_avg_accuracy']:.3f}")
+  print(f"Results saved to: {output_dir}")
+
+requirements:
+  - torch
+  - torchvision
+  - clip-by-openai
+  - scikit-learn
+  - numpy
+  - pillow
+
+tags:
+  - evaluation
+  - metrics
+  - computer-vision
+  - model-testing

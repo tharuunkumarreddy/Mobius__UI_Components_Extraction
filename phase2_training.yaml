@@ -1,0 +1,319 @@
+name: phase2_training
+display_name: Phase 2 Training (Component Classification)
+description: Trains specialized CLIP models for component classification within each category
+
+parameters:
+  epochs:
+    type: int
+    default: 15
+    description: Number of training epochs per category
+  
+  batch_size:
+    type: int
+    default: 16
+    description: Batch size for training
+  
+  lr_head:
+    type: float
+    default: 1e-3
+    description: Learning rate for classification head
+  
+  lr_backbone:
+    type: float
+    default: 1e-5
+    description: Learning rate for CLIP backbone fine-tuning
+  
+  weight_decay:
+    type: float
+    default: 1e-4
+    description: Weight decay for regularization
+  
+  output_dir:
+    type: str
+    default: "/kaggle/working/phase2_clip_models"
+    description: Directory to save model checkpoints
+
+inputs:
+  clip_models:
+    type: dict
+    description: Dictionary of CLIP models per category
+  
+  split_dataset:
+    type: dataset
+    description: Dataset with train/val/test splits
+  
+  component_mappings:
+    type: file
+    format: json
+    description: Component mappings per category
+
+outputs:
+  trained_models:
+    type: dict
+    description: Dictionary of trained CLIP model checkpoints
+  
+  training_results:
+    type: file
+    format: json
+    description: Training results summary
+
+code: |
+  import os
+  import time
+  import json
+  from pathlib import Path
+  import torch
+  import torch.nn as nn
+  import torch.optim as optim
+  from torch.utils.data import Dataset, DataLoader
+  from torchvision import transforms
+  from PIL import Image
+  
+  # Setup paths
+  data_dir = Path("/kaggle/working/dataset_split")
+  output_dir = Path(output_dir)
+  output_dir.mkdir(parents=True, exist_ok=True)
+  device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+  
+  # Load component mappings
+  mappings_dir = Path("/kaggle/working/label_mappings")
+  with open(mappings_dir / "component_mappings.json") as f:
+      component_mappings = json.load(f)
+  
+  # Image extensions
+  IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+  
+  class CategoryComponentDataset(Dataset):
+      """Dataset for loading images from a specific category with component-level labels."""
+      def __init__(self, root: Path, category: str, component_mappings: dict, split: str = "train", transform=None):
+          self.transform = transform
+          self.category = category
+          self.split = split
+          
+          # Get components for this category
+          if category not in component_mappings:
+              raise ValueError(f"No components found for category: {category}")
+          
+          self.component_to_idx = component_mappings[category]["component_to_idx"]
+          self.components = component_mappings[category]["components"]
+          
+          # Build samples list
+          self.samples = []
+          category_folder = root / split / category
+          
+          if not category_folder.exists():
+              raise FileNotFoundError(f"Category folder not found: {category_folder}")
+          
+          for component in self.components:
+              component_dir = category_folder / component
+              if component_dir.exists():
+                  count = 0
+                  for img_path in component_dir.iterdir():
+                      if img_path.suffix.lower() in IMG_EXTS:
+                          self.samples.append((img_path, self.component_to_idx[component]))
+                          count += 1
+          
+          if len(self.samples) == 0:
+              raise ValueError(f"No samples found for category {category} in {split} split")
+  
+      def __len__(self):
+          return len(self.samples)
+  
+      def __getitem__(self, idx):
+          img_path, label = self.samples[idx]
+          try:
+              img = Image.open(img_path).convert("RGB")
+              if self.transform:
+                  img = self.transform(img)
+              return img, label
+          except Exception as e:
+              # Return a black image as fallback
+              img = Image.new('RGB', (224, 224), color='black')
+              if self.transform:
+                  img = self.transform(img)
+              return img, label
+  
+  def evaluate_model(model, data_loader, device):
+      """Evaluate the model on given data loader."""
+      model.eval()
+      correct = 0
+      total = 0
+      
+      with torch.no_grad():
+          for imgs, labels in data_loader:
+              imgs, labels = imgs.to(device), labels.to(device)
+              logits = model(imgs)
+              _, predicted = torch.max(logits.data, 1)
+              total += labels.size(0)
+              correct += (predicted == labels).sum().item()
+      
+      accuracy = 100 * correct / total if total > 0 else 0
+      return accuracy
+  
+  def train_category_model(category: str, model, component_mappings):
+      """Train a specialized CLIP model for a specific category."""
+      print(f"\n{'='*60}")
+      print(f"TRAINING CATEGORY: {category}")
+      print(f"{'='*60}")
+      
+      num_classes = len(component_mappings[category]["components"])
+      print(f"Number of components in {category}: {num_classes}")
+      
+      # Create transforms
+      train_transform = transforms.Compose([
+          transforms.Resize((224, 224)),
+          transforms.RandomResizedCrop(224, scale=(0.8, 1.0)),
+          transforms.RandomHorizontalFlip(p=0.5),
+          transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1),
+          transforms.ToTensor(),
+          transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073], 
+                             std=[0.26862954, 0.26130258, 0.27577711])
+      ])
+      
+      val_transform = transforms.Compose([
+          transforms.Resize((224, 224)),
+          transforms.ToTensor(),
+          transforms.Normalize(mean=[0.48145466, 0.4578275, 0.40821073], 
+                             std=[0.26862954, 0.26130258, 0.27577711])
+      ])
+      
+      # Create datasets
+      try:
+          train_dataset = CategoryComponentDataset(data_dir, category, component_mappings, "train", train_transform)
+          val_dataset = CategoryComponentDataset(data_dir, category, component_mappings, "val", val_transform)
+          
+          # Create data loaders
+          train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, 
+                                  num_workers=2, pin_memory=True)
+          val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, 
+                                num_workers=2, pin_memory=True)
+          
+      except Exception as e:
+          print(f"Error creating datasets for {category}: {e}")
+          return 0.0
+      
+      # Setup optimizer
+      optimizer = optim.AdamW([
+          {"params": model.head.parameters(), "lr": lr_head},
+          {"params": model.clip_model.visual.parameters(), "lr": lr_backbone}
+      ], weight_decay=weight_decay)
+      
+      criterion = nn.CrossEntropyLoss()
+      
+      # Training loop
+      best_val_acc = 0.0
+      best_model_path = output_dir / f"{category.lower()}_clip_best.pt"
+      
+      print(f"Starting training for {epochs} epochs...")
+      
+      for epoch in range(1, epochs + 1):
+          model.train()
+          
+          running_loss = 0.0
+          correct = 0
+          total = 0
+          
+          start_time = time.time()
+          
+          for batch_idx, (imgs, labels) in enumerate(train_loader):
+              imgs, labels = imgs.to(device), labels.to(device)
+              
+              optimizer.zero_grad()
+              
+              # Forward pass
+              logits = model(imgs)
+              loss = criterion(logits, labels)
+              
+              # Backward pass
+              loss.backward()
+              optimizer.step()
+              
+              # Statistics
+              running_loss += loss.item()
+              _, predicted = torch.max(logits.data, 1)
+              total += labels.size(0)
+              correct += (predicted == labels).sum().item()
+          
+          # Calculate metrics
+          train_acc = 100 * correct / total if total > 0 else 0
+          train_loss = running_loss / len(train_loader)
+          
+          # Validation
+          val_acc = evaluate_model(model, val_loader, device)
+          
+          epoch_time = time.time() - start_time
+          
+          print(f"Epoch {epoch:2d}/{epochs} | "
+                f"Train Loss: {train_loss:.4f} | "
+                f"Train Acc: {train_acc:.2f}% | "
+                f"Val Acc: {val_acc:.2f}% | "
+                f"Time: {epoch_time:.1f}s")
+          
+          # Save best model
+          if val_acc > best_val_acc:
+              best_val_acc = val_acc
+              
+              # Save model state
+              save_dict = {
+                  'clip_model_state': model.clip_model.state_dict(),
+                  'head_state': model.head.state_dict(),
+                  'component_to_idx': component_mappings[category]['component_to_idx'],
+                  'idx_to_component': component_mappings[category]['idx_to_component'],
+                  'components': component_mappings[category]['components'],
+                  'category': category,
+                  'val_acc': val_acc,
+                  'epoch': epoch,
+                  'feature_dim': model.feature_dim
+              }
+              
+              torch.save(save_dict, best_model_path)
+              print(f"  ✓ New best model saved! Val Acc: {val_acc:.2f}%")
+      
+      print(f"\nTraining completed for {category}")
+      print(f"Best validation accuracy: {best_val_acc:.2f}%")
+      print(f"Model saved to: {best_model_path}")
+      
+      return best_val_acc
+  
+  # Main training loop for all categories
+  print("Starting Phase 2: Training Specialized CLIP Models")
+  
+  results = {}
+  
+  for category in component_mappings.keys():
+      if category in clip_models:
+          try:
+              best_acc = train_category_model(category, clip_models[category], component_mappings)
+              results[category] = best_acc
+              print(f"\nCompleted {category}: {best_acc:.2f}% validation accuracy")
+          except Exception as e:
+              print(f"\nError training {category}: {e}")
+              results[category] = 0.0
+  
+  # Save results summary
+  results_path = output_dir / "training_results.json"
+  with open(results_path, 'w') as f:
+      json.dump(results, f, indent=2)
+  
+  print(f"\n{'='*60}")
+  print("PHASE 2 TRAINING COMPLETE")
+  print(f"{'='*60}")
+  print("\nResults Summary:")
+  for category, acc in results.items():
+      print(f"  {category}: {acc:.2f}%")
+  
+  print(f"\nResults saved to: {results_path}")
+  print(f"Models saved in: {output_dir}")
+
+requirements:
+  - torch
+  - torchvision
+  - clip-by-openai
+  - pillow
+
+tags:
+  - training
+  - clip
+  - computer-vision
+  - phase2
+  - component-classification
